@@ -46,10 +46,14 @@ static int _get_cost(const Dictionary &p_costs, const char *p_key, int p_default
 	return value ? (int)(*value) : p_default;
 }
 
-// Floods the window of the grid around the origin from the seeds, in two layers of window cells, one per route: a path
-// starts in the around layer and moves to the through layer the first time it enters terrain that costs anything or a
-// blocker, and stays there, so the around layer holds what's reachable without going through anything and the through
+// Floods the window of the grid around the origin from the seeds, in three layers of window cells, one per route: a path
+// starts in the around layers and moves to the through layer the first time it enters terrain that costs anything or a
+// blocker, and stays there, so the around layers hold what's reachable without going through anything and the through
 // layer what's reachable by going through something, open air beyond it included.
+// The around layers keep two arrivals per cell: the cheapest in the first, and in the second the cheapest that went a
+// different way round the terrain. Each around arrival carries a count that tells ways round apart: the counts of two
+// arrivals at one cell differ by the number of counted cells enclosed between their paths, so they're equal exactly when
+// the paths went the same way round all of them.
 // Dial's algorithm: cells wait in a ring of buckets indexed by their distance, and are expanded in distance order like
 // Dijkstra, without a heap. Every edge cost is a small positive integer, so a ring one larger than the largest step
 // never holds two distances in one bucket.
@@ -70,11 +74,14 @@ Dictionary AcousticFlood::flood(const PackedByteArray &p_solid_cells, const Pack
 	const int wall_cost = _get_cost(p_costs, "wall_cost", 400); // What a wall is worth: a cell further than its straight line plus this seals whatever resolves from it.
 	const int through_dominance_margin = _get_cost(p_costs, "through_dominance_margin", 80); // How much cheaper the around layer may reach a cell before the through layer stops expanding it.
 	const int seal_prune_margin = _get_cost(p_costs, "seal_prune_margin", 30); // Slack past the straight line plus a wall a cell may still be flooded.
+	const int around_second_dominance_margin = _get_cost(p_costs, "around_second_dominance_margin", 80); // How much cheaper the first around arrival may be at a cell before the second stops being expanded.
+	const int distinct_enclosed_cells_min = _get_cost(p_costs, "distinct_enclosed_cells_min", 2); // In cells, not tenths: the smallest connected mass of terrain and blockers that going either side of makes two around paths different.
 	ERR_FAIL_COND_V_MSG(cost_orthogonal <= 0 || cost_diagonal <= 0 || material_cost < 0 || blocker_cost_max < 0, result, "Step costs must be positive and material and blocker costs can't be negative.");
 
 	const int cell_count = side * side;
 	const int layered_count = cell_count * ROUTE_COUNT;
-	const int through_offset = cell_count * ROUTE_THROUGH; // Where the through layer's cells start, after the around layer's.
+	const int second_offset = cell_count * ROUTE_AROUND_SECOND; // Where the second around layer's cells start, after the first's.
+	const int through_offset = cell_count * ROUTE_THROUGH; // Where the through layer's cells start, after both around layers'.
 	const int largest_step = cost_diagonal + blocker_cost_max + material_cost; // A diagonal step out of a blocker straight into material charges all three at once.
 	const int bucket_count = largest_step + 1;
 
@@ -135,7 +142,61 @@ Dictionary AcousticFlood::flood(const PackedByteArray &p_solid_cells, const Pack
 		opaque[blocked_index] = 1;
 	}
 
-	// The field, both layers in one array each.
+	// The cells that tell ways round apart: those the around layers can't enter, blockers and terrain that costs anything,
+	// in masses joined by sides or corners, which no around path gets between. Terrain worth nothing isn't counted, as the
+	// around layers walk through it, and neither are masses of fewer than distinct_enclosed_cells_min cells, so passing either
+	// side of one is the same way round.
+	LocalVector<uint8_t> counted;
+	counted.resize(cell_count);
+	for (int i = 0; i < cell_count; i++) {
+		counted[i] = window_blocker_cost[i] != NOT_BLOCKED || window_weights[i] > 0;
+	}
+
+	const uint8_t sized = 2; // What a counted cell holds once its mass has been sized, 1 until then.
+	LocalVector<int32_t> mass; // The cells of the mass being sized, which doubles as the queue of its fill.
+	for (int i = 0; i < cell_count; i++) {
+		if (counted[i] != 1) {
+			continue;
+		}
+
+		mass.clear();
+		mass.push_back(i);
+		counted[i] = sized;
+		for (uint32_t cursor = 0; cursor < mass.size(); cursor++) {
+			const int mass_x = mass[cursor] % side;
+			const int mass_y = mass[cursor] / side;
+			for (int neighbour = 0; neighbour < NEIGHBOUR_COUNT; neighbour++) {
+				const int neighbour_x = mass_x + NEIGHBOUR_DX[neighbour];
+				const int neighbour_y = mass_y + NEIGHBOUR_DY[neighbour];
+				if (neighbour_x < 0 || neighbour_y < 0 || neighbour_x >= side || neighbour_y >= side || counted[neighbour_y * side + neighbour_x] != 1) {
+					continue;
+				}
+
+				counted[neighbour_y * side + neighbour_x] = sized;
+				mass.push_back(neighbour_y * side + neighbour_x);
+			}
+		}
+
+		if ((int)mass.size() < distinct_enclosed_cells_min) {
+			for (uint32_t cursor = 0; cursor < mass.size(); cursor++) {
+				counted[mass[cursor]] = 0;
+			}
+		}
+	}
+
+	// Per window cell, how many counted cells lie below it in its column, which is what a path's count moves by as it
+	// steps across that column there.
+	LocalVector<int32_t> counted_below;
+	counted_below.resize(cell_count);
+	for (int window_x = 0; window_x < side; window_x++) {
+		int column_count = 0;
+		for (int window_y = side - 1; window_y >= 0; window_y--) {
+			counted_below[window_y * side + window_x] = column_count;
+			column_count += counted[window_y * side + window_x] != 0;
+		}
+	}
+
+	// The field, every layer in one array each.
 	PackedInt32Array distances;
 	distances.resize(layered_count);
 	distances.fill(UNREACHED);
@@ -151,6 +212,8 @@ Dictionary AcousticFlood::flood(const PackedByteArray &p_solid_cells, const Pack
 	surcharges.resize(layered_count);
 	surcharges.fill(0);
 	int32_t *surcharge = surcharges.ptrw();
+	LocalVector<int32_t> enclosed; // The count each around arrival carries, which tells its way round from another's at the same cell. Only read where an arrival is.
+	enclosed.resize(through_offset);
 
 	LocalVector<LocalVector<int32_t>> buckets;
 	buckets.resize(bucket_count);
@@ -159,6 +222,9 @@ Dictionary AcousticFlood::flood(const PackedByteArray &p_solid_cells, const Pack
 	// through whichever exit is nearer each thing. A seed in a blocker's cells counts as having entered it: a through cell
 	// that pays the blocker on leaving, so what's beyond stays behind the blocker and nothing is reached around.
 	int pending_count = 0; // Queued cells not yet expanded, including stale duplicates.
+	const int player_cell_x = (int)Math::floor(p_player_point.x);
+	const int player_cell_y = (int)Math::floor(p_player_point.y);
+	const bool player_in_window = player_cell_x >= 0 && player_cell_y >= 0 && player_cell_x < side && player_cell_y < side;
 	const Vector2 *seeds = p_seed_window_cells.ptr();
 	for (int seed = 0; seed < p_seed_window_cells.size(); seed++) {
 		const int seed_x = (int)seeds[seed].x;
@@ -167,6 +233,14 @@ Dictionary AcousticFlood::flood(const PackedByteArray &p_solid_cells, const Pack
 		int seed_layered_index = seed_y * side + seed_x;
 		if (window_blocker_cost[seed_layered_index] != NOT_BLOCKED) {
 			seed_layered_index += through_offset;
+		} else {
+			// Seeds in other columns than the player's start with the count of the steps from the player's cell across to theirs,
+			// so arrivals from different seeds compare as if every path had started at the player.
+			enclosed[seed_layered_index] = 0;
+			const int seed_step = seed_x > player_cell_x ? 1 : -1;
+			for (int column_x = player_cell_x; player_in_window && column_x != seed_x; column_x += seed_step) {
+				enclosed[seed_layered_index] += seed_step * counted_below[player_cell_y * side + (seed_step > 0 ? column_x + 1 : column_x)];
+			}
 		}
 
 		const Vector2 exit_point = p_player_point.clamp(Vector2(seed_x, seed_y), Vector2(seed_x + 1, seed_y + 1));
@@ -187,16 +261,23 @@ Dictionary AcousticFlood::flood(const PackedByteArray &p_solid_cells, const Pack
 		for (uint32_t entry = 0; entry < bucket.size(); entry++) {
 			const int layered_index = bucket[entry];
 			if (dist[layered_index] != distance) {
-				continue; // Queued again cheaper since, that entry handles it.
+				continue; // Queued again cheaper since, or moved to the second around layer: that entry handles it.
 			}
 
 			const bool in_through = layered_index >= through_offset;
-			const int index = in_through ? layered_index - through_offset : layered_index;
+			const bool in_second = !in_through && layered_index >= second_offset;
+			const int index = layered_index % cell_count;
 
-			// A through cell the around layer reaches this much cheaper carries nothing of the sound there, and nothing beyond it
-			// is reached any cheaper through it than from its around self, which crosses into the through layer at the same
-			// price, so expanding it would be wasted. The around entry was expanded before this one if it's cheaper.
+			// A through cell the first around layer reaches this much cheaper carries nothing of the sound there, and nothing
+			// beyond it is reached any cheaper through it than from its around self, which crosses into the through layer at the
+			// same price, so expanding it would be wasted. The around entry was expanded before this one if it's cheaper.
 			if (in_through && dist[index] != UNREACHED && dist[index] + through_dominance_margin < distance) {
+				continue;
+			}
+
+			// Likewise a second around arrival this far behind the first at its cell. Whatever it reaches the first reaches by the
+			// same steps, so it only falls further behind from here.
+			if (in_second && dist[index] + around_second_dominance_margin < distance) {
 				continue;
 			}
 
@@ -223,9 +304,15 @@ Dictionary AcousticFlood::flood(const PackedByteArray &p_solid_cells, const Pack
 				}
 
 				// Entering terrain that costs anything, or a blocker, takes the path into the through layer, where it stays. Terrain
-				// worth nothing is passed in either layer: a one-tile gap is a way around, not through.
+				// worth nothing is passed in any layer: a one-tile gap is a way around, not through. Only the first around arrival
+				// crosses: the second is never the cheaper of the two at their cell and crossing costs both the same, so the through
+				// layer would keep nothing of it.
 				const bool crossing = window_blocker_cost[neighbour_index] != NOT_BLOCKED || window_weights[neighbour_index] > 0;
-				const int neighbour_layered_index = (in_through || crossing) ? neighbour_index + through_offset : neighbour_index;
+				if (crossing && in_second) {
+					continue;
+				}
+
+				const bool to_through = in_through || crossing;
 
 				// A blocker is charged once per crossing, as the path leaves its cells for open air, at the price of the cell just
 				// left: steps between its cells are free, and so is a path ending inside, while one starting inside pays on its way out.
@@ -254,9 +341,28 @@ Dictionary AcousticFlood::flood(const PackedByteArray &p_solid_cells, const Pack
 					continue;
 				}
 
-				const int current_distance = dist[neighbour_layered_index];
-				if (current_distance != UNREACHED && current_distance <= next_distance) {
-					continue;
+				// Which of the neighbour's arrivals this would be, if it's cheaper than what's there: the through one, or around the
+				// first if it's the cheapest yet, else the second if it went a different way round than the first.
+				int neighbour_layered_index = neighbour_index + through_offset;
+				int next_enclosed = 0;
+				if (to_through) {
+					if (dist[neighbour_layered_index] != UNREACHED && dist[neighbour_layered_index] <= next_distance) {
+						continue;
+					}
+				} else {
+					// A step from one column to the next moves the count by the counted cells below the path's cell in the right-hand
+					// column of the two, up going right and down going left. So a step and its reverse cancel, a diagonal counts like
+					// the two side steps around it, and going around a counted cell's other side comes out one apart.
+					next_enclosed = enclosed[layered_index] + dx * counted_below[dx > 0 ? neighbour_index : index];
+					const int first_distance = dist[neighbour_index];
+					const int second_distance = dist[neighbour_index + second_offset];
+					if (first_distance == UNREACHED || next_distance < first_distance) {
+						neighbour_layered_index = neighbour_index;
+					} else if (enclosed[neighbour_index] != next_enclosed && (second_distance == UNREACHED || next_distance < second_distance)) {
+						neighbour_layered_index = neighbour_index + second_offset;
+					} else {
+						continue;
+					}
 				}
 
 				// A cell this much further by any route than as the crow flies seals whatever resolves from it, so the flood needn't
@@ -271,10 +377,25 @@ Dictionary AcousticFlood::flood(const PackedByteArray &p_solid_cells, const Pack
 					}
 				}
 
+				// A first around arrival beaten by one that went a different way round becomes the second, in place of any there,
+				// which was no cheaper. It's further than the one beating it, so it hasn't been expanded and no parent points at
+				// it, and its entry in the buckets goes stale. Around arrivals carry no material or surcharge to move along.
+				if (neighbour_layered_index == neighbour_index && dist[neighbour_index] != UNREACHED && enclosed[neighbour_index] != next_enclosed) {
+					dist[neighbour_index + second_offset] = dist[neighbour_index];
+					parent[neighbour_index + second_offset] = parent[neighbour_index];
+					enclosed[neighbour_index + second_offset] = enclosed[neighbour_index];
+					buckets[dist[neighbour_index] % bucket_count].push_back(neighbour_index + second_offset);
+					pending_count++;
+				}
+
 				dist[neighbour_layered_index] = next_distance;
 				parent[neighbour_layered_index] = layered_index;
 				material[neighbour_layered_index] = next_material;
 				surcharge[neighbour_layered_index] = next_surcharge;
+				if (!to_through) {
+					enclosed[neighbour_layered_index] = next_enclosed;
+				}
+
 				buckets[next_distance % bucket_count].push_back(neighbour_layered_index);
 				pending_count++;
 			}
@@ -418,11 +539,23 @@ static bool _has_line_of_sight_between_points(const uint8_t *p_window_opaque, in
 }
 
 // Returns the index of the farthest of the points after p_from_index, up to p_last_index, that's in view from the point,
-// assuming view is lost once along the path and not regained (true along a corridor), so it can gallop and bisect rather
-// than test every point.
-static int _farthest_visible_point(const LocalVector<ResolvePoint> &p_points, const uint8_t *p_window_opaque, int p_side, const ResolvePoint &p_from, int p_from_index, int p_last_index) {
+// or p_from_index if none is. Unless p_view_regained, it assumes view is lost once along the path and not regained (true
+// along a corridor, and of the cheapest path to a cell), so it can gallop and bisect rather than test every point.
+static int _farthest_visible_point(const LocalVector<ResolvePoint> &p_points, const uint8_t *p_window_opaque, int p_side, const ResolvePoint &p_from, int p_from_index, int p_last_index, bool p_view_regained) {
 	if (_has_line_of_sight_between_points(p_window_opaque, p_side, p_from, p_points[p_last_index])) {
 		return p_last_index;
+	}
+
+	// A path the long way round something comes back into view beyond it, and a search by probes would find that or miss
+	// it by where they happen to land. Every point is tested instead, from the far end back, so the first in view is the farthest.
+	if (p_view_regained) {
+		for (int index = p_last_index - 1; index > p_from_index; index--) {
+			if (_has_line_of_sight_between_points(p_window_opaque, p_side, p_from, p_points[index])) {
+				return index;
+			}
+		}
+
+		return p_from_index;
 	}
 
 	int low_index = p_from_index; // Highest index known to be in view (the point we're at counts).
@@ -456,9 +589,10 @@ static int _farthest_visible_point(const LocalVector<ResolvePoint> &p_points, co
 // string is pinned to the center of every terrain cell the path goes through, so it's pulled taut between them and never
 // cuts through terrain the path didn't: a sound through a floor is heard from where it comes through the floor.
 // The path is followed through the parents from the end cell's layered index, whichever layers it runs through.
+// p_view_regained is for paths that may come back into view of a point after leaving it, see _farthest_visible_point().
 // Returns the window index of the first bend, or -1 when the end point is in view from the start, and the string's
 // length in cells in r_length. Bends are cell centers, so they sit half a cell inside the real corners.
-static int _pull_string(LocalVector<int32_t> &r_chain, LocalVector<ResolvePoint> &r_points, LocalVector<int32_t> &r_pins, const uint8_t *p_window_opaque, const uint8_t *p_window_solid, const int32_t *p_parents, int p_side, int p_cell_count, const ResolvePoint &p_start, const ResolvePoint &p_end, int p_end_layered_index, double &r_length) {
+static int _pull_string(LocalVector<int32_t> &r_chain, LocalVector<ResolvePoint> &r_points, LocalVector<int32_t> &r_pins, const uint8_t *p_window_opaque, const uint8_t *p_window_solid, const int32_t *p_parents, int p_side, int p_cell_count, const ResolvePoint &p_start, const ResolvePoint &p_end, int p_end_layered_index, bool p_view_regained, double &r_length) {
 	// The flood path as points, origin first, ending at the emitter itself.
 	r_chain.clear();
 	for (int walk = p_end_layered_index; walk != AcousticFlood::UNREACHED; walk = p_parents[walk]) {
@@ -493,7 +627,7 @@ static int _pull_string(LocalVector<int32_t> &r_chain, LocalVector<ResolvePoint>
 		}
 
 		const int stretch_end_index = pin_cursor < (int)r_pins.size() ? r_pins[pin_cursor] : last_index;
-		int farthest_index = _farthest_visible_point(r_points, p_window_opaque, p_side, current_point, current_index, stretch_end_index);
+		int farthest_index = _farthest_visible_point(r_points, p_window_opaque, p_side, current_point, current_index, stretch_end_index, p_view_regained);
 		if (farthest_index <= current_index) {
 			// Neighbouring path cells always see each other unless the next is a blocker, which is opaque but passable, so the
 			// string bends at it: sound through a blocker is heard from the blocker. Or the start point just sits awkwardly in its cell.
@@ -581,6 +715,10 @@ Dictionary AcousticFlood::resolve(const Dictionary &p_field, int p_layer_offset,
 	const ResolvePoint first_seed_center(p_seed_window_cells[0].x + 0.5, p_seed_window_cells[0].y + 0.5);
 	const ResolvePoint straight_from_point = player_in_window ? player_point : first_seed_center;
 
+	// The second around layer's paths go the long way round something, so later parts of them come back into view and the
+	// string takes that shortcut. The other layers' paths are the cheapest to their cells, which lose view once.
+	const bool view_regained = p_layer_offset == cell_count * ROUTE_AROUND_SECOND;
+
 	LocalVector<int32_t> chain;
 	LocalVector<ResolvePoint> points;
 	LocalVector<int32_t> pins;
@@ -638,7 +776,7 @@ Dictionary AcousticFlood::resolve(const Dictionary &p_field, int p_layer_offset,
 		const bool snapped_away = snapped_x != window_x || snapped_y != window_y;
 		const ResolvePoint end_point = snapped_away ? _clamp_into_cell(emitter_point, snapped_x, snapped_y, cell_inset) : emitter_point;
 
-		// This emitter's exit: the root of its path, which for a through cell lies back in the around layer.
+		// This emitter's exit: the root of its path, which for a through cell lies back in an around layer.
 		int root_layered_index = layered_index;
 		while (parents[root_layered_index] != UNREACHED) {
 			root_layered_index = parents[root_layered_index];
@@ -654,7 +792,7 @@ Dictionary AcousticFlood::resolve(const Dictionary &p_field, int p_layer_offset,
 
 		const double start_hop = start_point.distance_to(straight_from_point);
 		double string_length = 0.0;
-		const int first_bend_index = _pull_string(chain, points, pins, line_of_sight_mask, window_solid, parents, side, cell_count, start_point, end_point, layered_index, string_length);
+		const int first_bend_index = _pull_string(chain, points, pins, line_of_sight_mask, window_solid, parents, side, cell_count, start_point, end_point, layered_index, view_regained, string_length);
 		states[emitter_index] = EMITTER_REACHED;
 		occlusions[emitter_index] = (float)occlusion;
 		const double path_distance = (start_hop + string_length + end_point.distance_to(emitter_point)) * cell_size;
@@ -683,6 +821,7 @@ void AcousticFlood::_bind_methods() {
 	BIND_CONSTANT(NOT_BLOCKED);
 	BIND_CONSTANT(WEIGHT_FULL);
 	BIND_CONSTANT(ROUTE_AROUND);
+	BIND_CONSTANT(ROUTE_AROUND_SECOND);
 	BIND_CONSTANT(ROUTE_THROUGH);
 	BIND_CONSTANT(ROUTE_COUNT);
 	BIND_CONSTANT(EMITTER_OUT_OF_RANGE);

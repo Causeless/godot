@@ -1,10 +1,11 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <class name="AcousticFlood" inherits="Object" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../../../doc/class.xsd">
 	<brief_description>
-		Two-layer distance field flood over a grid of terrain cells, for sound propagation.
+		Three-layer distance field flood over a grid of terrain cells, for sound propagation.
 	</brief_description>
 	<description>
-		Floods a window of a baked grid of terrain cells from a set of seed cells, in two layers: paths that have gone through nothing yet (the around route) and paths that have gone through terrain that costs anything or a blocker (the through route). Terrain is passable at a cost scaled by the cell's weight, blockers at their own cost, charged once as a path leaves their cells for open air. The caller keeps the grid and everything that reads the result; only the flood lives here, for speed.
+		Floods a window of a baked grid of terrain cells from a set of seed cells, in three layers: the cheapest path to each cell that has gone through nothing yet (the around route), the cheapest such path that went a different way round the terrain than that one (the second around route), and paths that have gone through terrain that costs anything or a blocker (the through route). Terrain is passable at a cost scaled by the cell's weight, blockers at their own cost, charged once as a path leaves their cells for open air. The caller keeps the grid and everything that reads the result; only the flood lives here, for speed.
+		Two around paths to a cell went a different way round when a connected mass of blockers and terrain that costs anything, joined by sides or corners, lies enclosed between them. Masses of fewer than [code]distinct_enclosed_cells_min[/code] cells are ignored, so passing either side of a small one is the same way round. Which of two different arrivals is the first is decided by the flood's distances alone and may swap as the seeds move; an arrival only replaces the second when it's strictly cheaper.
 	</description>
 	<tutorials>
 	</tutorials>
@@ -25,8 +26,8 @@
 			<description>
 				Floods the square window of [param window_side] cells a side whose top left grid cell is [param window_origin_cell], over a grid of [param row_length] by [param row_amount] cells given as one byte per cell in [param solid_cells] (non-zero for solid) and [param cell_weights] (0 to [constant WEIGHT_FULL], how much a solid cell costs to enter; empty counts every solid cell as full). Cells outside the grid are open air.
 				The flood starts from [param seed_window_cells], in window cell coordinates, each at its distance from [param player_point], in continuous window cell coordinates. [param blocked_cells] are grid cells covered by blockers, each with a cost in [param blocked_costs] (tenths of a cell, capped at [code]blocker_cost_max[/code]), which also sets how much crossing it occludes, see [method resolve].
-				[param costs] tunes the flood, in tenths of a cell: [code]cost_orthogonal[/code], [code]cost_diagonal[/code], [code]max_distance[/code], [code]material_cost[/code], [code]material_cost_max[/code], [code]blocker_cost_max[/code], [code]wall_cost[/code], [code]through_dominance_margin[/code] and [code]seal_prune_margin[/code].
-				Returns a dictionary of arrays over both layers, the around layer's cells first and the through layer's after them at an offset of the window's cell count: [code]distances[/code] and [code]parents[/code] (window layered indices, [constant UNREACHED] where the flood didn't get) and [code]surcharges[/code] (how much of the distance is material entered and blockers crossed rather than travel), and over the window's cells only, [code]window_solid[/code] and [code]window_opaque[/code] (solid, or solid or blocked). The dictionary is what [method resolve] takes as its field.
+				[param costs] tunes the flood, in tenths of a cell: [code]cost_orthogonal[/code], [code]cost_diagonal[/code], [code]max_distance[/code], [code]material_cost[/code], [code]material_cost_max[/code], [code]blocker_cost_max[/code], [code]wall_cost[/code], [code]through_dominance_margin[/code], [code]seal_prune_margin[/code] and [code]around_second_dominance_margin[/code] (how far behind the first around arrival at its cell the second may be before the flood stops expanding it), and in cells, [code]distinct_enclosed_cells_min[/code].
+				Returns a dictionary of arrays over all [constant ROUTE_COUNT] layers, each layer's cells at an offset of the window's cell count times its route, [constant ROUTE_AROUND] first: [code]distances[/code] and [code]parents[/code] (window layered indices, [constant UNREACHED] where the flood didn't get) and [code]surcharges[/code] (how much of the distance is material entered and blockers crossed rather than travel), and over the window's cells only, [code]window_solid[/code] and [code]window_opaque[/code] (solid, or solid or blocked). The dictionary is what [method resolve] takes as its field.
 			</description>
 		</method>
 		<method name="resolve" qualifiers="static">
@@ -44,6 +45,7 @@
 				Resolves each of [param emitter_points], in continuous window cell coordinates, against one layer of a [method flood] result [param field], the one starting at [param layer_offset]: whether sound reaches it that way and, if so, how far it travels along the taut path, the cell its sound last appears from on its way to the player and the occlusion it picks up. The window is [param window_side] cells a side with [param window_origin_cell] at its top left, each cell [param cell_size] px; strings are pulled from [param player_point] and the flood's [param seed_window_cells], all in window cell coordinates.
 				[param costs] takes [code]max_attenuation_distance[/code] (px), [code]wall_cost[/code] and [code]occlusion_halving_cost[/code] (tenths of a cell, positive), [code]snap_max_ring[/code] and [code]cell_inset[/code] (cells). An emitter's occlusion is [code]1 - 0.5 ^ (surcharge / occlusion_halving_cost)[/code]: every [code]occlusion_halving_cost[/code] of material and blocker cost on the way halves what's left of the sound.
 				Returns a dictionary of arrays, one entry per emitter: [code]emitter_states[/code] ([constant EMITTER_OUT_OF_RANGE], [constant EMITTER_SEALED] or [constant EMITTER_REACHED]), [code]emitter_cells[/code] (the open grid cell resolved from), [code]emitter_costs[/code] (px, the taut path plus what's charged on it, INF unless reached), [code]emitter_path_distances[/code] (px, INF unless reached), [code]emitter_straight_distances[/code] (px), [code]emitter_opening_cells[/code] (grid cell of the first bend, the emitter's own with a clear line) and [code]emitter_occlusions[/code] (0 to 1).
+				An emitter whose cell has no arrival in the layer, as most have none in the second around layer, is [constant EMITTER_SEALED] for it. The second around layer's path goes straight to the farthest part of it in view, so where its emitter is in view, or a later part of its path that the first's also goes by, it comes out with the same cost and opening as the first's, or nearly.
 			</description>
 		</method>
 	</methods>
@@ -58,12 +60,15 @@
 			Weight of a cell full of the hardest material, which costs the full material cost to enter.
 		</constant>
 		<constant name="ROUTE_AROUND" value="0">
-			The flood's first layer: paths that went through nothing yet.
+			The flood's first layer: the cheapest path to each cell that went through nothing yet.
 		</constant>
-		<constant name="ROUTE_THROUGH" value="1">
-			The flood's second layer: paths that went through terrain or a blocker.
+		<constant name="ROUTE_AROUND_SECOND" value="1">
+			The flood's second layer: the cheapest path to each cell that went through nothing yet and went a different way round the terrain than the first layer's.
 		</constant>
-		<constant name="ROUTE_COUNT" value="2">
+		<constant name="ROUTE_THROUGH" value="2">
+			The flood's third layer: paths that went through terrain or a blocker.
+		</constant>
+		<constant name="ROUTE_COUNT" value="3">
 			How many layers the flood has.
 		</constant>
 		<constant name="EMITTER_OUT_OF_RANGE" value="0">

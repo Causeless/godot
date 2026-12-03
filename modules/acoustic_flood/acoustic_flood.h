@@ -34,9 +34,10 @@
 #include "core/object/object.h"
 #include "core/variant/dictionary.h"
 
-// A distance field flood for sound propagation: a two-layer Dial's algorithm flood over a window of a baked grid of
-// terrain cells, where terrain is passable at a cost and blockers at theirs. The caller keeps the grid,
-// the window and everything that reads the result; this class only floods.
+// A distance field flood for sound propagation: a three-layer Dial's algorithm flood over a window of a baked grid of
+// terrain cells, where terrain is passable at a cost and blockers at theirs, and open air is reached up to two different
+// ways round the terrain in it. The caller keeps the grid, the window and everything that reads the result; this class
+// only floods.
 class AcousticFlood : public Object {
 	GDCLASS(AcousticFlood, Object);
 
@@ -48,9 +49,10 @@ public:
 		UNREACHED = -1, // Distance and parent of cells the flood didn't reach.
 		NOT_BLOCKED = -1, // Blocker cost of cells no blocker covers.
 		WEIGHT_FULL = 255, // Weight of a cell full of the hardest material, which costs the full material cost to enter.
-		ROUTE_AROUND = 0, // The flood's first layer: paths that went through nothing yet.
-		ROUTE_THROUGH = 1, // Its second layer: paths that went through terrain or a blocker.
-		ROUTE_COUNT = 2,
+		ROUTE_AROUND = 0, // The flood's first layer: the cheapest path to each cell that went through nothing yet.
+		ROUTE_AROUND_SECOND = 1, // Its second layer: the cheapest such path that went a different way round the terrain than the first layer's.
+		ROUTE_THROUGH = 2, // Its third layer: paths that went through terrain or a blocker.
+		ROUTE_COUNT = 3,
 		EMITTER_OUT_OF_RANGE = 0, // Resolved emitter further than the attenuation distance as the crow flies.
 		EMITTER_SEALED = 1, // Within range but no route this way is better than a wall, or buried inside thick terrain.
 		EMITTER_REACHED = 2, // Sound gets there this way, see its path distance, opening and occlusion.
