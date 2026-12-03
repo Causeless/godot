@@ -99,6 +99,7 @@ class BetsyCompressor : public Object {
 	mutable CommandQueueMT command_queue;
 	bool exit = false;
 	WorkerThreadPool::TaskID task_id = WorkerThreadPool::INVALID_TASK_ID;
+	Thread::ID pump_thread_id = Thread::UNASSIGNED_ID;
 
 	struct BetsyShader {
 		RID compiled;
@@ -126,7 +127,15 @@ public:
 	void init();
 	void finish();
 
+	// Whether the caller is a task the pump thread picked up while yielding.
+	bool is_on_pump_thread() const { return Thread::get_caller_id() == pump_thread_id; }
+
 	Error compress(BetsyFormat p_format, Image *r_img) {
+		if (is_on_pump_thread()) {
+			// Only this thread flushes the queue, so waiting on it from here would never return.
+			return _compress(p_format, r_img);
+		}
+
 		Error err;
 		command_queue.push_and_ret(this, &BetsyCompressor::_compress, &err, p_format, r_img);
 		return err;

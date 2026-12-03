@@ -281,6 +281,7 @@ void BetsyCompressor::init() {
 
 void BetsyCompressor::_assign_mt_ids(WorkerThreadPool::TaskID p_pump_task_id) {
 	task_id = p_pump_task_id;
+	pump_thread_id = Thread::get_caller_id();
 }
 
 // Yield thread to WTP so other tasks can be done on it.
@@ -906,6 +907,10 @@ Error _betsy_compress_s3tc(Image *r_img, Image::UsedChannels p_channels) {
 
 void free_device() {
 	if (betsy != nullptr) {
+		if (betsy->is_on_pump_thread()) {
+			// The pump loop is below us on the stack and can't exit until we return, so the compressor stays.
+			return;
+		}
 		betsy->finish();
 		memdelete(betsy);
 	}
